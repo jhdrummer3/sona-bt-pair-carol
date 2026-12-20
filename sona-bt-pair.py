@@ -7,8 +7,9 @@ ordinary GTK window with Yes and No buttons, which screen readers can read.
 Nothing is paired unless the person chooses Yes. Devices that were accepted
 are marked as trusted, so they can reconnect by themselves later.
 
-It also has a window (sona-bt-pair --window) with two sections:
-"Pair a new device", and "Your phone on this computer", which shows the
+It also has a window (sona-bt-pair --window) with three sections:
+"Pair a new device", "Pair headphones, keyboards, mice and braille
+displays" (devices.py), and "Your phone on this computer", which shows the
 phone screen here and lets this keyboard control the phone, for iPhone and
 Android (phone_link.py).
 
@@ -31,6 +32,7 @@ for _lib in (os.path.join(HERE, "..", "lib", "sona-bt-pair"), HERE):
         sys.path.insert(0, _lib)
         break
 import phone_link  # noqa: E402
+import devices  # noqa: E402
 
 AGENT_PATH = "/org/sona/btpair"
 CAPABILITY = "KeyboardDisplay"
@@ -67,10 +69,11 @@ AGENT_XML = """
 """
 
 
-def say(text):
-    """Speak text aloud without waiting. Works even if the screen reader is busy."""
+def say(text, priority="important"):
+    """Speak text aloud without waiting. Works even if the screen reader is busy.
+    "message" waits for what is being said to finish instead of cutting in."""
     try:
-        subprocess.Popen(["spd-say", "-P", "important", text],
+        subprocess.Popen(["spd-say", "-P", priority, text],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         pass
@@ -473,6 +476,30 @@ Phone keyboard over Bluetooth (also works without a cable)
                         f6="recent apps"),
 }
 
+DEVICE_HELP = """How to pair headphones, keyboards, mice and braille displays
+
+1. Choose the kind of device: Headphones or speakers, Keyboard, Mouse or trackpad, or Braille display.
+2. Put the device in pairing mode. Most devices do this when you hold the power button or a Bluetooth button for a few seconds, until they beep, speak or flash. The device's own guide says how.
+3. Choose "Search for devices". The search takes 20 seconds. You hear the name of each device that is found.
+4. Go to the list "Devices found" and use the Up and Down arrows to choose your device.
+5. Choose "Pair and connect".
+If you hear a code, follow what it says. For a keyboard, type the code on that keyboard, then press Enter on it. For headphones, the code box usually says 0000; press Enter. If a window asks whether to pair, press Enter for yes.
+After pairing, the device is trusted, so it connects by itself next time you switch it on.
+
+Headphones and speakers
+After they connect, you are asked whether all sound should play through them, including the screen reader. Choose Yes to hear everything there.
+"Play sound on this computer again" sends the sound back to the computer's own speakers. If the headphones are switched off or go out of range, the sound comes back to the computer by itself.
+
+Braille displays
+Switch the display on and turn on its Bluetooth first. Some displays need Bluetooth chosen in their own menu.
+After pairing, you are asked whether the screen reader should use the display. Choose Yes, and Sona Manager sets up BRLTTY, which drives the display for Linda. You may be asked for your password. The display is found again by itself every time the computer starts.
+
+Forget this device
+Removes the chosen device from this computer. To use it again, pair it again.
+
+Already paired devices are in the list too. Choose one and "Pair and connect" to connect it again.
+"""
+
 SETTINGS_FILE = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
     "sona-bt-pair", "settings.json")
@@ -501,7 +528,7 @@ def save_settings(data):
 class MainWindow(Gtk.Window):
     def __init__(self):
         super().__init__(title="Sona Bluetooth Pairing")
-        self.set_default_size(560, 520)
+        self.set_default_size(600, 720)
         self.set_border_width(12)
         self.settings = load_settings()
         self.phone = self.settings.get("phone")
@@ -517,7 +544,10 @@ class MainWindow(Gtk.Window):
         self.connect("key-release-event", self.on_key, False)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.add(outer)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.add(outer)
+        self.add(scroller)
 
         # ----- Section 1: pairing -----
         pair_frame = Gtk.Frame(label="Pair a new device")
@@ -531,7 +561,10 @@ class MainWindow(Gtk.Window):
         pair_box.pack_start(self.pair_button, False, False, 0)
         outer.pack_start(pair_frame, False, False, 0)
 
-        # ----- Section 2: phone on computer -----
+        # ----- Section 2: headphones, keyboards, mice, braille -----
+        outer.pack_start(self.build_devices(), False, False, 0)
+
+        # ----- Section 3: phone on computer -----
         phone_frame = Gtk.Frame(label="Your phone on this computer")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
@@ -582,6 +615,447 @@ class MainWindow(Gtk.Window):
         self.status("Phone screen and phone keyboard are off.", False)
         self.show_all()
         self.pair_button.grab_focus()
+
+    # ---------- headphones, keyboards, mice and braille displays ----------
+    SEARCH_SECONDS = 20
+    MAX_FOUND_SPOKEN = 6
+
+    def build_devices(self):
+        self.finder = devices.Finder(self.bus)
+        self.kind = self.settings.get("device_kind")
+        if self.kind not in devices.KINDS:
+            self.kind = "audio"
+        self.dev_rows = {}       # address -> Gtk.ListBoxRow
+        self.dev_seq = 0
+        self.searching = False
+        self.search_ticks = 0
+        self.spoken_found = set()
+        self.dev_busy = False
+        self.dev_action = 0      # goes up with every new action
+
+        frame = Gtk.Frame(label="Pair headphones, keyboards, mice and "
+                                "braille displays")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        frame.add(box)
+
+        kind_label = Gtk.Label(label="Kind of device:", xalign=0)
+        box.pack_start(kind_label, False, False, 0)
+        self.kind_radios = {}
+        group = None
+        for key, text in (("audio", "Head_phones or speakers"),
+                          ("keyboard", "Key_board"),
+                          ("mouse", "_Mouse or trackpad"),
+                          ("braille", "Braille _display")):
+            radio = Gtk.RadioButton.new_with_mnemonic_from_widget(group, text)
+            group = group or radio
+            radio.set_active(key == self.kind)
+            radio.connect("toggled", self.on_kind, key)
+            self.kind_radios[key] = radio
+            box.pack_start(radio, False, False, 0)
+
+        self.search_button = Gtk.Button.new_with_mnemonic(
+            "S_earch for devices")
+        self.search_button.get_accessible().set_description(
+            "Turns Bluetooth on and looks for devices in pairing mode for "
+            f"{self.SEARCH_SECONDS} seconds")
+        self.search_button.connect("clicked", self.on_search)
+        box.pack_start(self.search_button, False, False, 0)
+
+        list_label = Gtk.Label(label="Devices fo_und:", use_underline=True,
+                               xalign=0)
+        self.device_list = Gtk.ListBox()
+        self.device_list.set_selection_mode(Gtk.SelectionMode.BROWSE)
+        self.device_list.set_sort_func(self._row_order)
+        self.device_list.connect("row-activated",
+                                 lambda *_: self.on_pair_device(None))
+        self.device_list.get_accessible().set_name("Devices found")
+        placeholder = Gtk.Label(label="No devices yet. Choose Search for "
+                                      "devices.")
+        placeholder.show()
+        self.device_list.set_placeholder(placeholder)
+        list_label.set_mnemonic_widget(self.device_list)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(150)
+        scroll.set_shadow_type(Gtk.ShadowType.IN)
+        scroll.add(self.device_list)
+        box.pack_start(list_label, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+
+        self.pair_dev_button = Gtk.Button.new_with_mnemonic(
+            "Pair and co_nnect")
+        self.pair_dev_button.get_accessible().set_description(
+            "Pairs the device chosen in the list and connects it. "
+            "Enter in the list does the same.")
+        self.pair_dev_button.connect("clicked", self.on_pair_device)
+        self.forget_button = Gtk.Button.new_with_mnemonic(
+            "_Forget this device")
+        self.forget_button.get_accessible().set_description(
+            "Removes the device chosen in the list from this computer")
+        self.forget_button.connect("clicked", self.on_forget)
+        self.sound_back_button = Gtk.Button.new_with_mnemonic(
+            "Play sound on this compu_ter again")
+        self.sound_back_button.get_accessible().set_description(
+            "Sends all sound, including the screen reader, back to this "
+            "computer's own speakers")
+        self.sound_back_button.connect("clicked", self.on_sound_back)
+        dev_help = Gtk.Button.new_with_mnemonic("How to pair de_vices")
+        dev_help.connect("clicked", lambda *_: self.show_help(
+            "How to pair devices", DEVICE_HELP))
+        self.dev_status = Gtk.Label(xalign=0)
+        self.dev_status.set_line_wrap(True)
+        self.dev_status.set_selectable(True)
+        for w in (self.pair_dev_button, self.forget_button,
+                  self.sound_back_button, dev_help, self.dev_status):
+            box.pack_start(w, False, False, 0)
+        self.dev_say("Choose the kind of device, put it in pairing mode, "
+                     "then choose Search for devices.", False)
+        self.refresh_devices()
+        return frame
+
+    def dev_say(self, text, speak=True, priority="important"):
+        self.dev_status.set_text(text)
+        if speak:
+            say(text, priority)
+
+    def kind_words(self, plural=False):
+        return devices.KINDS[self.kind][1 if plural else 0]
+
+    def _row_order(self, a, b):
+        return (a.group, a.seq) > (b.group, b.seq)
+
+    def selected_device(self):
+        row = self.device_list.get_selected_row()
+        return getattr(row, "dev", None)
+
+    def on_kind(self, radio, key):
+        if not radio.get_active() or key == self.kind:
+            return
+        self.kind = key
+        self.dev_action += 1
+        self.settings["device_kind"] = key
+        save_settings(self.settings)
+        for row in list(self.dev_rows.values()):
+            row.destroy()
+        self.dev_rows.clear()
+        self.refresh_devices()
+
+    def refresh_devices(self, announce=False, then=None):
+        def got(devs, err):
+            if err and not announce:
+                self.dev_say(err, False)
+            shown = devices.choose(devs, self.kind)
+            self.fill_devices(shown)
+            if announce:
+                for d in shown:
+                    if (d.kind == self.kind and not d.paired
+                            and d.address not in self.spoken_found
+                            and len(self.spoken_found) < self.MAX_FOUND_SPOKEN):
+                        self.spoken_found.add(d.address)
+                        say(f"Found {d.name}.", "message")
+            if then:
+                then(shown)
+        self.finder.refresh(got)
+
+    def fill_devices(self, shown):
+        """Update the list in place, so the line the person is on stays."""
+        seen = set()
+        for d in shown:
+            seen.add(d.address)
+            text = d.describe(self.kind)
+            row = self.dev_rows.get(d.address)
+            if row is None:
+                row = Gtk.ListBoxRow()
+                row.label = Gtk.Label(label=text, xalign=0)
+                row.label.set_line_wrap(True)
+                row.label.set_margin_start(6)
+                row.label.set_margin_top(4)
+                row.label.set_margin_bottom(4)
+                row.add(row.label)
+                row.seq = self.dev_seq
+                self.dev_seq += 1
+                row.dev = d
+                row.group = 0 if d.kind == self.kind else 1
+                self.dev_rows[d.address] = row
+                self.device_list.add(row)
+                row.show_all()
+            elif row.label.get_text() != text:
+                row.label.set_text(text)
+            row.get_accessible().set_name(text)
+            row.dev = d
+            row.group = 0 if d.kind == self.kind else 1
+        for address in [a for a in self.dev_rows if a not in seen]:
+            self.dev_rows.pop(address).destroy()
+        self.device_list.invalidate_sort()
+        if self.device_list.get_selected_row() is None:
+            first = self.device_list.get_row_at_index(0)
+            if first is not None:
+                self.device_list.select_row(first)
+
+    def set_dev_busy(self, busy):
+        self.dev_busy = busy
+        for w in (self.pair_dev_button, self.forget_button,
+                  self.search_button):
+            w.set_sensitive(not busy)
+
+    def on_search(self, _btn):
+        if self.searching:
+            self.stop_search("Search stopped.")
+            return
+        self.search_button.set_sensitive(False)
+
+        def started(err):
+            self.search_button.set_sensitive(True)
+            if err:
+                self.dev_say(err)
+                return
+            self.searching = True
+            self.search_ticks = 0
+            self.spoken_found = set()
+            self.search_button.set_label("Stop s_earching")
+            self.dev_say(f"Searching for {self.kind_words(True)} for "
+                         f"{self.SEARCH_SECONDS} seconds. Put your device in "
+                         "pairing mode now.")
+            GLib.timeout_add_seconds(2, self.search_tick)
+
+        self.finder.start_search(started)
+
+    def search_tick(self):
+        if not self.searching:
+            return False
+        self.search_ticks += 2
+        if self.search_ticks >= self.SEARCH_SECONDS:
+            self.stop_search(None)
+            return False
+        self.refresh_devices(announce=True)
+        return True
+
+    def stop_search(self, words):
+        self.searching = False
+        self.finder.stop_search()
+        self.search_button.set_label("S_earch for devices")
+
+        def summary(shown):
+            if words:
+                self.dev_say(words)
+                return
+            n = sum(1 for d in shown if d.kind == self.kind)
+            if n == 0 and not shown:
+                self.dev_say(f"Search finished. No {self.kind_words(True)} "
+                             "were found. Make sure the device is on and in "
+                             "pairing mode, then search again.", True, "message")
+                return
+            found = (f"1 {self.kind_words()}" if n == 1
+                     else f"{n} {self.kind_words(True)}")
+            others = len(shown) - n
+            extra = (f", and {others} other device{'s' if others != 1 else ''}"
+                     " that did not say what kind it is" if others else "")
+            self.dev_say(f"Search finished. Found {found}{extra}. Go to the "
+                         "list Devices found, choose one, and choose Pair "
+                         "and connect.", True, "message")
+            if self.get_focus() is self.search_button and shown:
+                self.device_list.get_selected_row().grab_focus()
+
+        self.refresh_devices(then=summary)
+
+    # ----- pairing -----
+    def on_pair_device(self, _btn):
+        dev = self.selected_device()
+        if dev is None:
+            self.dev_say("Choose a device in the list first. Search for "
+                         "devices if the list is empty.")
+            return
+        if self.dev_busy:
+            return
+        if self.searching:
+            self.searching = False
+            self.finder.stop_search()
+            self.search_button.set_label("S_earch for devices")
+        kind = dev.kind if dev.kind in devices.KINDS else self.kind
+        self.dev_action += 1
+        action = self.dev_action
+        self.set_dev_busy(True)
+        ensure_agent()
+
+        def paired(err):
+            if err:
+                self.set_dev_busy(False)
+                self.dev_say(err)
+                self.refresh_devices()
+                return
+            self.finder.set_trusted(dev, trusted)
+
+        def trusted(*_):
+            if kind == "braille":
+                # Most braille displays have no connection of their own here:
+                # BRLTTY opens one when it uses the display.
+                self.set_dev_busy(False)
+                self.refresh_devices()
+                self.offer_braille(dev)
+                return
+            if dev.connected:
+                connected(None)
+                return
+            self.dev_say(f"Connecting {dev.name}.")
+            self.finder.connect(dev, connected)
+
+        def connected(err):
+            self.set_dev_busy(False)
+            self.refresh_devices()
+            if err:
+                self.dev_say(f"{dev.name} is paired, but it did not connect. "
+                             f"{err}")
+                return
+            if kind == "audio":
+                self.dev_say(f"{dev.name} is connected. Getting its sound "
+                             "ready.")
+                self.wait_for_sound(dev, 10, action)
+            elif kind == "keyboard":
+                self.dev_say(f"{dev.name} is connected. You can type on it "
+                             "now.")
+            else:
+                self.dev_say(f"{dev.name} is connected and ready.")
+
+        if dev.paired:
+            trusted()
+            return
+        if kind == "keyboard":
+            hint = ("If you hear a code, type it on the keyboard, then press "
+                    "Enter on that keyboard.")
+        else:
+            hint = "If you hear a code or a question, follow what it says."
+        self.dev_say(f"Pairing with {dev.name}. {hint}")
+        self.finder.pair(dev, paired)
+
+    def ask(self, question, detail):
+        """A yes or no question in this window. The screen reader reads it."""
+        d = Gtk.MessageDialog(transient_for=self, modal=True,
+                              message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE, text=question)
+        d.set_title(question)
+        d.format_secondary_text(detail)
+        d.add_button("_No", Gtk.ResponseType.NO)
+        yes = d.add_button("_Yes", Gtk.ResponseType.YES)
+        d.set_default_response(Gtk.ResponseType.YES)
+        yes.grab_focus()
+        resp = d.run()
+        d.destroy()
+        return resp == Gtk.ResponseType.YES
+
+    # ----- sound -----
+    def wait_for_sound(self, dev, tries, action):
+        if action != self.dev_action:
+            return    # the person has done something else since
+        found = devices.bluetooth_sink(dev.address)
+        if found:
+            self.offer_sound(dev, *found)
+            return
+        if tries <= 0:
+            self.dev_say(f"{dev.name} is connected, but it has no sound "
+                         "output yet. Switch it off and on again if you hear "
+                         "nothing.")
+            return
+        GLib.timeout_add_seconds(1, lambda: self.wait_for_sound(
+            dev, tries - 1, action) and False)
+
+    def offer_sound(self, dev, sink, _desc):
+        if devices.default_sink() == sink:
+            self.dev_say(f"{dev.name} is connected. All sound plays through "
+                         "it now.")
+            return
+        if not self.ask(f"Play sound through {dev.name}?",
+                        f"{dev.name} is connected. Choose Yes to hear all "
+                        "sound there, including the screen reader. Choose No "
+                        "to keep sound on this computer."):
+            self.dev_say(f"{dev.name} is connected. Sound stays on this "
+                         "computer.")
+            return
+        before = devices.default_sink()
+        if before and not before.startswith("bluez_output."):
+            self.settings["computer_sink"] = before
+            save_settings(self.settings)
+        if devices.send_sound_to(sink):
+            self.dev_say(f"Sound now plays through {dev.name}. To change "
+                         "back, choose Play sound on this computer again.")
+        else:
+            self.dev_say(f"Sorry, the sound could not be moved to {dev.name}.")
+
+    def on_sound_back(self, _btn):
+        target = devices.computer_sink(self.settings.get("computer_sink"))
+        if target is None:
+            self.dev_say("No sound output was found on this computer.")
+            return
+        name, desc = target
+        if devices.send_sound_to(name):
+            self.dev_say(f"Sound plays on this computer again, through {desc}.")
+        else:
+            self.dev_say("Sorry, the sound could not be moved.")
+
+    # ----- braille -----
+    def offer_braille(self, dev):
+        cmd = devices.braille_setup_command(dev.address, dev.name)
+        if cmd is None:
+            self.dev_say(f"{dev.name} is paired. To use it with a screen "
+                         "reader, set BRLTTY's braille device to bluetooth:"
+                         f"{dev.address}.")
+            return
+        if not self.ask(f"Use {dev.name} with the screen reader?",
+                        f"{dev.name} is paired. Choose Yes, and Sona Manager "
+                        "sets up BRLTTY, so the screen reader shows braille "
+                        "on it. You may be asked for your password."):
+            self.dev_say(f"{dev.name} is paired. You can set it up later in "
+                         "Sona Manager, Devices, Braille Display.")
+            return
+        self.dev_say(f"Setting up {dev.name} for braille. You may be asked "
+                     "for your password.")
+        self.set_dev_busy(True)
+
+        def work():
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=300)
+                code = r.returncode
+                lines = [x for x in (r.stdout + "\n" + r.stderr).splitlines()
+                         if x.strip()]
+                said = lines[-1] if lines else ""
+            except (OSError, subprocess.TimeoutExpired) as e:
+                code, said = 1, str(e)
+
+            def done():
+                self.set_dev_busy(False)
+                if code == 0:
+                    self.dev_say(said or f"Done. Switch {dev.name} on; it is "
+                                 "found within a few seconds.")
+                elif code in (126, 127) and not said.startswith("Braille"):
+                    self.dev_say("Setting up braille was cancelled.")
+                else:
+                    self.dev_say("Braille could not be set up. " + said)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_forget(self, _btn):
+        dev = self.selected_device()
+        if dev is None:
+            self.dev_say("Choose a device in the list first.")
+            return
+        if self.dev_busy or not self.ask(
+                f"Forget {dev.name}?",
+                "It is removed from this computer. To use it again, pair it "
+                "again."):
+            return
+        self.dev_action += 1
+        self.set_dev_busy(True)
+
+        def gone(err):
+            self.set_dev_busy(False)
+            self.dev_say(err or f"{dev.name} was forgotten.")
+            self.refresh_devices()
+
+        self.finder.forget(dev, gone)
 
     # ---------- helpers ----------
     def status(self, text, speak):
@@ -765,13 +1239,16 @@ class MainWindow(Gtk.Window):
         self.keyboard.start(started)
 
     def on_help(self, _btn):
-        d = Gtk.Dialog(title="How to use your phone on this computer",
-                       transient_for=self, modal=True)
+        self.show_help("How to use your phone on this computer",
+                       PHONE_HELP[self.phone])
+
+    def show_help(self, title, text):
+        d = Gtk.Dialog(title=title, transient_for=self, modal=True)
         d.set_default_size(560, 560)
         d.add_button("_Close", Gtk.ResponseType.CLOSE)
         view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD)
         view.set_cursor_visible(True)
-        view.get_buffer().set_text(PHONE_HELP[self.phone])
+        view.get_buffer().set_text(text)
         view.get_accessible().set_name("Help")
         scroll = Gtk.ScrolledWindow()
         scroll.add(view)
@@ -815,6 +1292,8 @@ class MainWindow(Gtk.Window):
         return True
 
     def on_destroy(self, _win):
+        if self.searching:
+            self.finder.stop_search()
         self.keyboard.stop()
         self.mirror.stop()
         self.android.stop()
