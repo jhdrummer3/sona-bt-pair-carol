@@ -1,7 +1,7 @@
 # Sona Bluetooth Pairing
 
-Pair phones, headphones, speakers and keyboards with a Linux computer,
-using a screen reader.
+Pair phones, headphones, speakers, keyboards, mice and braille displays
+with a Linux computer, using a screen reader.
 
 Many Linux Bluetooth tools ask you to confirm a pairing in a pop-up
 notification. Screen readers often cannot reach the buttons in those
@@ -21,7 +21,7 @@ notifications, so pairing fails. Sona Bluetooth Pairing fixes that.
 ## The window
 
 The "Bluetooth Pairing" desktop icon opens the window
-(`sona-bt-pair --window`). It has two sections.
+(`sona-bt-pair --window`). It has three sections.
 
 ### Pair a new device
 
@@ -31,6 +31,42 @@ The "Get ready to pair" button runs `sona-bt-pair-now`. It:
 - starts the pairing helper if it is not running,
 - makes the computer visible to other devices for 3 minutes,
 - and says aloud that it is ready.
+
+### Pair headphones, keyboards, mice and braille displays
+
+New in version 1.3. Here this computer looks for the device, so you
+choose it from a list.
+
+1. Choose the kind of device: **Headphones or speakers**, **Keyboard**,
+   **Mouse or trackpad**, or **Braille display**. The app remembers it.
+2. Put the device in pairing mode.
+3. Choose **Search for devices**. It looks for 20 seconds and says the
+   name of each new device it finds.
+4. In the list **Devices found**, choose your device with the arrow keys.
+   Devices of the chosen kind come first. Devices that do not say what
+   kind they are come after them, marked "kind not known". Phones and
+   computers are left out (use "Get ready to pair" for phones).
+5. Choose **Pair and connect**, or press Enter in the list. Any code or
+   question is spoken and shown by the pairing helper, as always. For a
+   keyboard, type the code you hear on that keyboard, then press Enter
+   on it. The device is then trusted, so it reconnects by itself.
+
+After pairing:
+
+- **Headphones and speakers:** you are asked whether all sound should
+  play through them, including the screen reader. **Play sound on this
+  computer again** sends the sound back to the output used before.
+- **Keyboards and mice:** they are connected and ready.
+- **Braille displays:** you are asked whether the screen reader should
+  use the display. On Sona, Yes runs `pkexec sona braille bluetooth
+  ADDRESS NAME`, so Sona Manager sets up BRLTTY for that display (Linda
+  shows braille through BRLTTY). You may be asked for your password.
+  Elsewhere the app tells you the BRLTTY device to use,
+  `bluetooth:ADDRESS`.
+- **Forget this device** removes the chosen device from this computer.
+
+Already paired devices are in the list too; **Pair and connect**
+connects them again. **How to pair devices** opens the full help.
 
 ### Your phone on this computer
 
@@ -126,7 +162,14 @@ To test the window without Bluetooth:
 
     ./result/bin/sona-bt-pair --test-dialog
 
+To try the device list with made-up devices and no Bluetooth at all, set
+`SONA_BT_TEST=1` and `SONA_BT_FAKE_DEVICES` to a JSON file of BlueZ
+objects (path to {"org.bluez.Device1": {properties}}), then open the
+window. Pairing always works in that mode.
+
 ## License
+
+Copyright (C) 2026 Carol and Josh (jhdrummer3).
 
 Sona Bluetooth Pairing is free software under the GNU Affero General
 Public License, version 3 (AGPL-3.0). See the LICENSE file.
